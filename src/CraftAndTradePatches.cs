@@ -2,18 +2,38 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
+using UnityEngine;
 
 namespace ZedZone.BetterNestedBags
 {
     /// <summary>
     /// 制作合成与商人交易套包补丁：
-    /// 1. 工作台/熔炉/便携合成识别玩家套包与附近箱子内套包的原料，并精确维护 localSourceCount 分界线。
-    /// 2. 取消制作时支持向嵌套子包返还工具耐久。
-    /// 3. 商人买卖、货币找零与批量售卖全面识别套包内物品。
+    /// 1. 工作台/熔炉/便携合成识别玩家套包与附近箱子内套包的原料，精确维护 localSourceCount 分界线；
+    ///    附近箱子展开结果按帧号 + 拓扑版本 + 外部包版本 + 深度上限独立缓存，避免同帧移包或局部去重串味；
+    /// 2. 取消制作时支持向嵌套子包返还工具耐久；
+    /// 3. 商人买卖、货币找零与批量售卖实时读取玩家随身套包，不受跨模组暂移缓存污染。
     /// </summary>
     [HarmonyPatch]
     internal static class Patch_CraftPanel_GetCraftSourceInventories
     {
+        private static readonly List<InventoryData> s_nearbyNestedCache = new List<InventoryData>(32);
+
+        private static int s_nearbyCacheFrame = -1;
+        private static int s_nearbyCacheTopoVer = -1;
+        private static int s_nearbyCacheExtVer = -1;
+        private static int s_nearbyCacheMaxDepth = -1;
+        private static long s_nearbyCacheSig;
+
+        internal static void ClearCaches()
+        {
+            s_nearbyNestedCache.Clear();
+            s_nearbyCacheFrame = -1;
+            s_nearbyCacheTopoVer = -1;
+            s_nearbyCacheExtVer = -1;
+            s_nearbyCacheMaxDepth = -1;
+            s_nearbyCacheSig = 0;
+        }
+
         [HarmonyTargetMethod]
         private static MethodBase TargetMethod()
         {
@@ -29,17 +49,20 @@ namespace ZedZone.BetterNestedBags
             Il2CppSystem.Collections.Generic.List<InventoryData> __result)
         {
             if (Plugin.EnableNestedCrafting == null || !Plugin.EnableNestedCrafting.Value) return;
-            if (__result == null || __result.Count == 0) return;
+            if (__result == null) return;
+            int origCount = __result.Count;
+            if (origCount == 0) return;
 
+            var scratch = NestedBagCore.RentScratch();
             try
             {
-                int origCount = __result.Count;
                 int clampedLocal = Math.Clamp(localSourceCount, 0, origCount);
+                var visited = scratch.Visited;
+                var localSeeds = scratch.ListA;
+                var nearbySeeds = scratch.ListB;
+                var localNested = scratch.ListC;
 
-                var visited = new HashSet<IntPtr>();
-                var localSeeds = new List<InventoryData>(clampedLocal);
-                var nearbySeeds = new List<InventoryData>(Math.Max(0, origCount - clampedLocal));
-
+                long nearbySig = 17;
                 for (int i = 0; i < origCount; i++)
                 {
                     var inv = __result[i];
@@ -49,17 +72,21 @@ namespace ZedZone.BetterNestedBags
                         visited.Add(p);
 
                     if (i < clampedLocal)
+                    {
                         localSeeds.Add(inv);
+                    }
                     else
+                    {
                         nearbySeeds.Add(inv);
+                        nearbySig = unchecked(nearbySig * 31L + p.ToInt64());
+                    }
                 }
 
-                // 1. 玩家随身与工作台自身嵌套子包插入到 localSourceCount 之前，保持界面“身上/附近”统计边界准确
-                var localNested = NestedBagCore.CollectDescendantInventories(localSeeds, visited);
-                var playerCd = NestedBagCore.LocalPlayer?.characterData;
+                // 1. 玩家随身嵌套子包优先走缓存（拓扑版本实时受控），工作台/非随身本地容器仅补充其自身子包
+                var playerCd = NestedBagCore.LocalPlayerCharacterData;
                 if (playerCd != null)
                 {
-                    var extraCarried = NestedBagCore.CollectExtraNestedInventories(playerCd);
+                    var extraCarried = NestedBagCore.GetLocalPlayerExtraNested(playerCd);
                     for (int i = 0; i < extraCarried.Count; i++)
                     {
                         var inv = extraCarried[i];
@@ -68,6 +95,14 @@ namespace ZedZone.BetterNestedBags
                             localNested.Add(inv);
                     }
                 }
+
+                for (int i = localSeeds.Count - 1; i >= 0; i--)
+                {
+                    if (NestedBagCore.TryCheckOwnedByLocalPlayerFast(localSeeds[i], out _))
+                        localSeeds.RemoveAt(i);
+                }
+                if (localSeeds.Count > 0)
+                    NestedBagCore.CollectDescendantInventoriesInto(localSeeds, visited, localNested);
 
                 if (localNested.Count > 0)
                 {
@@ -80,19 +115,49 @@ namespace ZedZone.BetterNestedBags
                     localSourceCount = insertPos;
                 }
 
-                // 2. 附近储物箱内部的套包子包追加到列表末尾（受配置项开关控制）
+                // 2. 附近储物箱内部的套包子包使用独立 visited 展开并按帧+双版本号缓存，再与本地来源去重合并
                 if (Plugin.IncludeNearbyContainerNestedBags != null &&
                     Plugin.IncludeNearbyContainerNestedBags.Value &&
                     nearbySeeds.Count > 0)
                 {
-                    var nearbyNested = NestedBagCore.CollectDescendantInventories(nearbySeeds, visited);
-                    for (int i = 0; i < nearbyNested.Count; i++)
-                        __result.Add(nearbyNested[i]);
+                    int frame = Time.frameCount;
+                    int topoVer = NestedBagCore.TopologyVersion;
+                    int extVer = NestedBagCore.ExternalBagVersion;
+                    int maxDepth = NestedBagCore.EffectiveMaxDepth;
+
+                    if (frame != s_nearbyCacheFrame ||
+                        topoVer != s_nearbyCacheTopoVer ||
+                        extVer != s_nearbyCacheExtVer ||
+                        maxDepth != s_nearbyCacheMaxDepth ||
+                        nearbySig != s_nearbyCacheSig)
+                    {
+                        s_nearbyNestedCache.Clear();
+                        var nearbyVisited = scratch.SecondaryVisited;
+                        nearbyVisited.Clear();
+                        NestedBagCore.CollectDescendantInventoriesInto(nearbySeeds, nearbyVisited, s_nearbyNestedCache);
+                        s_nearbyCacheFrame = frame;
+                        s_nearbyCacheTopoVer = topoVer;
+                        s_nearbyCacheExtVer = extVer;
+                        s_nearbyCacheMaxDepth = maxDepth;
+                        s_nearbyCacheSig = nearbySig;
+                    }
+
+                    for (int i = 0; i < s_nearbyNestedCache.Count; i++)
+                    {
+                        var inv = s_nearbyNestedCache[i];
+                        IntPtr p = NestedBagCore.Ptr(inv);
+                        if (p != IntPtr.Zero && visited.Add(p))
+                            __result.Add(inv);
+                    }
                 }
             }
             catch (Exception ex)
             {
                 Plugin.LogOnce("craft_sources", ex);
+            }
+            finally
+            {
+                NestedBagCore.ReturnScratch(scratch);
             }
         }
     }
@@ -109,45 +174,59 @@ namespace ZedZone.BetterNestedBags
             if (Plugin.EnableNestedCrafting == null || !Plugin.EnableNestedCrafting.Value) return;
             if (__result == null) return;
 
+            var scratch = NestedBagCore.RentScratch();
             try
             {
-                var visited = new HashSet<IntPtr>();
-                var seeds = new List<InventoryData>(__result.Count);
-                for (int i = 0; i < __result.Count; i++)
+                var visited = scratch.Visited;
+                var nonPlayerSeeds = scratch.ListA;
+                var nested = scratch.ListB;
+
+                int count = __result.Count;
+                for (int i = 0; i < count; i++)
                 {
                     var inv = __result[i];
                     if (inv == null) continue;
                     IntPtr p = NestedBagCore.Ptr(inv);
                     if (p != IntPtr.Zero) visited.Add(p);
-                    seeds.Add(inv);
+                    if (!NestedBagCore.TryCheckOwnedByLocalPlayerFast(inv, out _))
+                        nonPlayerSeeds.Add(inv);
                 }
 
-                var nested = NestedBagCore.CollectDescendantInventories(seeds, visited);
-                for (int i = 0; i < nested.Count; i++)
-                    __result.Add(nested[i]);
-
-                var cd = NestedBagCore.LocalPlayer?.characterData;
+                var cd = NestedBagCore.LocalPlayerCharacterData;
                 if (cd != null)
                 {
-                    var extra = NestedBagCore.CollectExtraNestedInventories(cd);
-                    for (int i = 0; i < extra.Count; i++)
+                    var liveExtra = scratch.ListC;
+                    NestedBagCore.CollectLocalPlayerExtraNestedLive(cd, liveExtra);
+                    for (int i = 0; i < liveExtra.Count; i++)
                     {
-                        var inv = extra[i];
+                        var inv = liveExtra[i];
                         IntPtr p = NestedBagCore.Ptr(inv);
                         if (p != IntPtr.Zero && visited.Add(p))
                             __result.Add(inv);
                     }
+                }
+
+                if (nonPlayerSeeds.Count > 0)
+                {
+                    NestedBagCore.CollectDescendantInventoriesInto(nonPlayerSeeds, visited, nested);
+                    for (int i = 0; i < nested.Count; i++)
+                        __result.Add(nested[i]);
                 }
             }
             catch (Exception ex)
             {
                 Plugin.LogOnce("craft_refund", ex);
             }
+            finally
+            {
+                NestedBagCore.ReturnScratch(scratch);
+            }
         }
     }
 
     /// <summary>
     /// 商人系统全递归：GetAllCharacterItems、购买扣币、批量出售与持有判断均依赖此方法。
+    /// 采用实时遍历且不覆写长寿命缓存，确保与收藏保护暂移逻辑同时加载时不会丢失已归还的背包。
     /// </summary>
     [HarmonyPatch(typeof(NPCInteractController), nameof(NPCInteractController.GetAllCharacterInventories))]
     internal static class Patch_NPCInteractController_GetAllCharacterInventories
@@ -158,39 +237,39 @@ namespace ZedZone.BetterNestedBags
             if (Plugin.EnableNestedTrading == null || !Plugin.EnableNestedTrading.Value) return;
             if (__result == null) return;
 
+            var scratch = NestedBagCore.RentScratch();
             try
             {
-                var visited = new HashSet<IntPtr>();
-                var seeds = new List<InventoryData>(__result.Count);
-                for (int i = 0; i < __result.Count; i++)
+                var cd = NestedBagCore.LocalPlayerCharacterData;
+                if (cd == null) return;
+
+                var extra = scratch.ListC;
+                NestedBagCore.CollectLocalPlayerExtraNestedLive(cd, extra);
+                if (extra.Count == 0) return;
+
+                var visited = scratch.Visited;
+                int count = __result.Count;
+                for (int i = 0; i < count; i++)
                 {
-                    var inv = __result[i];
-                    if (inv == null) continue;
-                    IntPtr p = NestedBagCore.Ptr(inv);
+                    IntPtr p = NestedBagCore.Ptr(__result[i]);
                     if (p != IntPtr.Zero) visited.Add(p);
-                    seeds.Add(inv);
                 }
 
-                var nested = NestedBagCore.CollectDescendantInventories(seeds, visited);
-                for (int i = 0; i < nested.Count; i++)
-                    __result.Add(nested[i]);
-
-                var cd = NestedBagCore.LocalPlayer?.characterData;
-                if (cd != null)
+                for (int i = 0; i < extra.Count; i++)
                 {
-                    var extra = NestedBagCore.CollectExtraNestedInventories(cd);
-                    for (int i = 0; i < extra.Count; i++)
-                    {
-                        var inv = extra[i];
-                        IntPtr p = NestedBagCore.Ptr(inv);
-                        if (p != IntPtr.Zero && visited.Add(p))
-                            __result.Add(inv);
-                    }
+                    var inv = extra[i];
+                    IntPtr p = NestedBagCore.Ptr(inv);
+                    if (p != IntPtr.Zero && visited.Add(p))
+                        __result.Add(inv);
                 }
             }
             catch (Exception ex)
             {
                 Plugin.LogOnce("trade_invs", ex);
+            }
+            finally
+            {
+                NestedBagCore.ReturnScratch(scratch);
             }
         }
     }

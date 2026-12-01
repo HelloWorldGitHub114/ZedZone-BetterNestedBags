@@ -19,9 +19,10 @@ namespace ZedZone.BetterNestedBags
     {
         public const string PluginGuid = "zedzone.betternestedbags";
         public const string PluginName = "Better Nested Bags";
-        public const string PluginVersion = "1.0.1";
+        public const string PluginVersion = "1.0.2";
 
         internal static ManualLogSource Logs;
+        private Harmony _harmony;
 
         internal static ConfigEntry<bool> Enabled;
         internal static ConfigEntry<int> MaxNestDepth;
@@ -66,13 +67,13 @@ namespace ZedZone.BetterNestedBags
                 return;
             }
 
-            var harmony = new Harmony(PluginGuid);
+            _harmony = new Harmony(PluginGuid);
             int applied = 0;
             int skipped = 0;
 
             Type[] patchTypes =
             {
-                // 角色核心查询、归属判定、增量差额扣料与任务同步
+                // 角色核心查询、归属判定、增量差额扣料、拓扑失效与任务同步
                 typeof(Patch_BasicCharacterController_GetTotalItemNumberByID),
                 typeof(Patch_BasicCharacterController_GetAllItemListById_Return),
                 typeof(Patch_BasicCharacterController_GetAllItemListById_OutList),
@@ -85,33 +86,58 @@ namespace ZedZone.BetterNestedBags
                 typeof(Patch_BasicCharacterController_RemoveItemFromCharacter_Instance),
                 typeof(Patch_BasicCharacterController_RemoveItemsFromCharacter),
                 typeof(Patch_InventoryData_AddItem_NestedSync),
+                typeof(Patch_InventoryData_RemoveItem_NestedSync),
+                typeof(Patch_InventoryData_RemoveItems_Instance),
+                typeof(Patch_InventoryData_RemoveItems_StaticSingle),
+                typeof(Patch_InventoryData_RemoveItems_StaticMulti),
+                typeof(Patch_InventoryData_RemoveItemsByNumber),
+                typeof(Patch_InventoryData_RestoreLayoutSnapshot),
+                typeof(Patch_HumanCharacterController_EquipClothing),
+                typeof(Patch_HumanCharacterController_OnUnEquipClothing),
+                typeof(Patch_HumanCharacterController_UnEquipEquipment1),
+                typeof(Patch_HumanCharacterController_UnEquipEquipment2),
+                typeof(Patch_HumanCharacterController_EquipBackpack),
+                typeof(Patch_HumanCharacterController_UnequipBackpack),
+                typeof(Patch_HumanCharacterController_UnequipBackpackKeepItem),
 
-                // 快捷栏套包使用与实时订阅刷新
+                // 快捷栏套包使用与实时差集订阅管理
                 typeof(Patch_ShortcutManager_ResolveFreshestItem),
                 typeof(Patch_ShortcutManager_GetItemNumberByIdAndCookState),
                 typeof(Patch_ShortcutManager_SelectShortcut_Weapon),
                 typeof(Patch_HumanCharacterController_IsItemOnCharacterInventories),
                 typeof(Patch_ShortcutPanel_RefreshInventorySubscriptions),
+                typeof(Patch_ShortcutPanel_OnDestroy),
 
                 // 制作合成与商人交易
                 typeof(Patch_CraftPanel_GetCraftSourceInventories),
                 typeof(Patch_CraftPanel_GetToolDurabilityRefundInventories),
                 typeof(Patch_NPCInteractController_GetAllCharacterInventories),
 
-                // 外部箱子嵌套工具与材料穿透
+                // 外部箱子嵌套工具与材料穿透、满包快捷拿取防吞物品保护
                 typeof(Patch_BasicItemUI_CollectExternalItemSourceInventories),
+                typeof(Patch_BasicItemUI_TakeItemToPlayerFromSource_Safe),
             };
 
             foreach (var patchType in patchTypes)
             {
-                if (PatchOne(harmony, patchType))
+                if (PatchOne(_harmony, patchType))
                     applied++;
                 else
                     skipped++;
             }
 
-            int hooked = harmony.GetPatchedMethods().Count();
+            int hooked = _harmony.GetPatchedMethods().Count();
             Log.LogInfo($"{PluginName} {PluginVersion}: {applied} patch group(s) applied, {skipped} skipped, {hooked} method(s) hooked.");
+        }
+
+        public override bool Unload()
+        {
+            HotbarNestedHelper.UnsubscribeAll();
+            Patch_CraftPanel_GetCraftSourceInventories.ClearCaches();
+            _harmony?.UnpatchSelf();
+            _harmony = null;
+            NestedBagCore.ClearAllCaches();
+            return true;
         }
 
         private static bool PatchOne(Harmony harmony, Type patchType)
